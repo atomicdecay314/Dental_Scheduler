@@ -14,6 +14,7 @@ class DoctorCreate(DoctorBase):
 
 class DoctorRead(DoctorBase):
     id: int
+    primary_room_id: int | None = None
 
     model_config = {"from_attributes": True}
 
@@ -172,6 +173,25 @@ class DoctorLeaveCreate(BaseModel):
 class DoctorLeaveRead(DoctorLeaveCreate):
     id: int
     doctor_name: str
+
+    model_config = {"from_attributes": True}
+
+
+# ---------------------------------------------------------------------------
+# RoomBlock
+# ---------------------------------------------------------------------------
+
+class RoomBlockCreate(BaseModel):
+    room_id: int
+    date_from: datetime
+    date_to: datetime
+    reason: str | None = None
+    blocked_by: str | None = None
+
+class RoomBlockRead(RoomBlockCreate):
+    id: int
+    room_name: str
+    warning: list[str] | None = None
 
     model_config = {"from_attributes": True}
 

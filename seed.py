@@ -42,6 +42,12 @@ def seed():
         db.add_all(rooms)
         db.flush()
 
+        # Assign each doctor their fixed operatory
+        doctors[0].primary_room_id = rooms[0].id  # Dr. Palash Mehta → Room 1
+        doctors[1].primary_room_id = rooms[1].id  # Dr. Varun Kumar  → Room 2
+        doctors[2].primary_room_id = rooms[2].id  # Dr. Rhea Singh   → Room 3
+        db.flush()
+
         db.execute(room_procedures.insert(), [
             {"room_id": rooms[0].id, "procedure": "cleaning"},
             {"room_id": rooms[0].id, "procedure": "filling"},
@@ -50,7 +56,7 @@ def seed():
             {"room_id": rooms[1].id, "procedure": "implant"},
             {"room_id": rooms[2].id, "procedure": "braces_consultation"},
             {"room_id": rooms[2].id, "procedure": "retainer_fitting"},
-            {"room_id": rooms[1].id, "procedure": "root_canal"},
+            {"room_id": rooms[2].id, "procedure": "root_canal"},
         ])
 
         # Global procedure duration fallbacks (doctor_id=None)

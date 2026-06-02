@@ -12,13 +12,14 @@ from sqlalchemy.orm import Session
 import scheduler
 import waitlist as wl
 from database import Base, engine, SessionLocal
-from models import Doctor, Room, Patient, Appointment, ProcedureConfig, Waitlist, DoctorAvailability, DoctorLeave
+from models import Doctor, Room, Patient, Appointment, ProcedureConfig, Waitlist, DoctorAvailability, DoctorLeave, RoomBlock
 from schemas import (
-    ChatRequest, AppointmentRead, SlotOption, DoctorRead,
+    ChatRequest, AppointmentRead, SlotOption, DoctorRead, RoomRead,
     ProcedureConfigCreate, ProcedureConfigRead,
     WaitlistRead, TriggerWaitlistRequest,
     DoctorAvailabilityCreate, DoctorAvailabilityRead,
     DoctorLeaveCreate, DoctorLeaveRead,
+    RoomBlockCreate, RoomBlockRead,
     EarlyEndRequest,
 )
 
@@ -37,8 +38,9 @@ def _migrate():
         varun  = db.query(Doctor).filter(Doctor.name == "Dr. Varun Kumar").first()
         rhea   = db.query(Doctor).filter(Doctor.name == "Dr. Rhea Singh").first()
         room2  = db.query(Room).filter(Room.name == "Room 2").first()
+        room3  = db.query(Room).filter(Room.name == "Room 3").first()
 
-        if not rhea or not room2:
+        if not rhea or not room3:
             return
 
         # root_canal associations
@@ -51,14 +53,23 @@ def _migrate():
         if not existing_dp:
             db.execute(doctor_procedures.insert(), [{"doctor_id": rhea.id, "procedure": "root_canal"}])
 
+        # root_canal lives in Rhea's primary room (Room 3), NOT Room 2.
+        # Repair any already-deployed DB that has the wrong (Room 2, root_canal) row.
+        if room2:
+            db.execute(
+                room_procedures.delete().where(
+                    room_procedures.c.room_id == room2.id,
+                    room_procedures.c.procedure == "root_canal",
+                )
+            )
         existing_rp = db.execute(
             room_procedures.select().where(
-                room_procedures.c.room_id == room2.id,
+                room_procedures.c.room_id == room3.id,
                 room_procedures.c.procedure == "root_canal",
             )
         ).fetchone()
         if not existing_rp:
-            db.execute(room_procedures.insert(), [{"room_id": room2.id, "procedure": "root_canal"}])
+            db.execute(room_procedures.insert(), [{"room_id": room3.id, "procedure": "root_canal"}])
 
         existing_cfg = db.query(ProcedureConfig).filter_by(procedure="root_canal", doctor_id=None).first()
         if not existing_cfg:
@@ -76,12 +87,13 @@ def _migrate():
             db.add_all(avails)
 
         db.commit()
-    except Exception:
+    except Exception as e:
         db.rollback()
+        print(f"[migration error] _migrate() failed, rolled back: {e}")
     finally:
         db.close()
 
-    # New nullable columns on appointments
+    # New nullable columns on appointments and doctors
     import sqlalchemy as sa
     with engine.connect() as conn:
         for col, typedef in [("actual_end_time", "DATETIME"), ("completed_at", "DATETIME")]:
@@ -90,6 +102,40 @@ def _migrate():
                 conn.commit()
             except Exception:
                 pass  # column already exists
+        try:
+            conn.execute(sa.text("ALTER TABLE doctors ADD COLUMN primary_room_id INTEGER"))
+            conn.commit()
+        except Exception as e:
+            print(f"[migration] doctors.primary_room_id column: {e}")
+
+    # Create room_blocks table if it doesn't exist yet
+    try:
+        from models import RoomBlock as _RoomBlock  # noqa: F401 — ensure model is imported
+        Base.metadata.tables["room_blocks"].create(bind=engine, checkfirst=True)
+    except Exception as e:
+        print(f"[migration] room_blocks table creation: {e}")
+
+    # Seed primary_room_id for the three known doctors when NULL
+    db2 = SessionLocal()
+    try:
+        palash = db2.query(Doctor).filter(Doctor.name == "Dr. Palash Mehta").first()
+        varun  = db2.query(Doctor).filter(Doctor.name == "Dr. Varun Kumar").first()
+        rhea   = db2.query(Doctor).filter(Doctor.name == "Dr. Rhea Singh").first()
+        room1  = db2.query(Room).filter(Room.name == "Room 1").first()
+        room2  = db2.query(Room).filter(Room.name == "Room 2").first()
+        room3  = db2.query(Room).filter(Room.name == "Room 3").first()
+        if palash and room1 and palash.primary_room_id is None:
+            palash.primary_room_id = room1.id
+        if varun and room2 and varun.primary_room_id is None:
+            varun.primary_room_id = room2.id
+        if rhea and room3 and rhea.primary_room_id is None:
+            rhea.primary_room_id = room3.id
+        db2.commit()
+    except Exception as e:
+        db2.rollback()
+        print(f"[migration error] seeding primary_room_id failed, rolled back: {e}")
+    finally:
+        db2.close()
 
 
 _migrate()
@@ -408,12 +454,20 @@ def chat(request: ChatRequest, db: Session = Depends(get_db)):
         end_time = new_time + timedelta(minutes=dur)
         old_start = state["old_start"]
 
-        slot = scheduler.find_best_slot(db, procedure, new_time, end_time, buffer_minutes=buf)
+        try:
+            slot = scheduler.find_best_slot(db, procedure, new_time, end_time, buffer_minutes=buf)
+        except scheduler.DoctorRoomConfigError as e:
+            state["start_time"] = None
+            return {"reply": str(e)}
         if not slot:
-            next_slot = scheduler.find_next_available_slot(
-                db, procedure, new_time,
-                duration_minutes=dur, buffer_minutes=buf,
-            )
+            try:
+                next_slot = scheduler.find_next_available_slot(
+                    db, procedure, new_time,
+                    duration_minutes=dur, buffer_minutes=buf,
+                )
+            except scheduler.DoctorRoomConfigError as e:
+                state["start_time"] = None
+                return {"reply": str(e)}
             if next_slot:
                 next_doc, next_room, next_start = next_slot
                 state["recommended_doctor_id"] = next_doc.id
@@ -562,7 +616,11 @@ def chat(request: ChatRequest, db: Session = Depends(get_db)):
         dur = state["duration_minutes"]
         buf = state["buffer_minutes"]
         end_time = start_time + timedelta(minutes=dur)
-        slot = scheduler.find_best_slot(db, procedure, start_time, end_time, buffer_minutes=buf)
+        try:
+            slot = scheduler.find_best_slot(db, procedure, start_time, end_time, buffer_minutes=buf)
+        except scheduler.DoctorRoomConfigError as e:
+            state["start_time"] = None
+            return {"reply": str(e)}
         if not slot:
             # Check if all qualified doctors are off that specific day of week
             _DAY_NAMES = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday']
@@ -590,11 +648,23 @@ def chat(request: ChatRequest, db: Session = Depends(get_db)):
                 state["start_time"] = None
                 return {"reply": msg}
 
-            next_slot = scheduler.find_next_available_slot(
-                db, procedure, start_time,
-                duration_minutes=dur,
-                buffer_minutes=buf,
-            )
+            # Detect whether the primary room for any qualified doctor is blocked
+            # in the requested window, so we can mention it in the next-slot message.
+            block_note = ""
+            for doc in qualified_docs:
+                if doc.primary_room_id and scheduler.is_room_blocked(db, doc.primary_room_id, start_time, end_time):
+                    block_note = f"The room is blocked at that time. "
+                    break
+
+            try:
+                next_slot = scheduler.find_next_available_slot(
+                    db, procedure, start_time,
+                    duration_minutes=dur,
+                    buffer_minutes=buf,
+                )
+            except scheduler.DoctorRoomConfigError as e:
+                state["start_time"] = None
+                return {"reply": str(e)}
             if next_slot:
                 next_doc, next_room, next_start = next_slot
                 state["recommended_doctor_id"] = next_doc.id
@@ -603,7 +673,7 @@ def chat(request: ChatRequest, db: Session = Depends(get_db)):
                 state["awaiting_confirmation"] = True
                 return {
                     "reply": (
-                        f"No slot available for a {procedure.replace('_', ' ')} at {start_time.strftime('%I:%M %p on %A %d %B')}. "
+                        f"{block_note}No slot available for a {procedure.replace('_', ' ')} at {start_time.strftime('%I:%M %p on %A %d %B')}. "
                         f"Next available: {next_doc.name} in {next_room.name} on {next_start.strftime('%A %d %B at %I:%M %p')}. "
                         f"Type 'confirm' to book that, 'no' to try a different time, "
                         f"or 'waitlist' to be added to the queue for your original time."
@@ -650,10 +720,12 @@ def available_slots(procedure: str, date: str, db: Session = Depends(get_db)):
     buffer_minutes = scheduler.get_buffer_minutes(duration_minutes, buf_pct)
 
     doctors = scheduler.get_doctors_for_procedure(db, procedure)
-    rooms   = scheduler.get_rooms_for_procedure(db, procedure)
 
-    if not doctors or not rooms:
-        raise HTTPException(status_code=404, detail=f"No doctors or rooms found for procedure '{procedure}'.")
+    if not doctors:
+        raise HTTPException(status_code=404, detail=f"No doctors found for procedure '{procedure}'.")
+
+    from sqlalchemy import select as _select
+    from models import room_procedures as _room_procedures
 
     options: list[SlotOption] = []
     slot_start = day.replace(hour=CLINIC_START, minute=0, second=0, microsecond=0)
@@ -662,21 +734,33 @@ def available_slots(procedure: str, date: str, db: Session = Depends(get_db)):
     while slot_start + timedelta(minutes=duration_minutes) <= day_end:
         slot_end = slot_start + timedelta(minutes=duration_minutes)
         for doctor in doctors:
+            if doctor.primary_room_id is None:
+                continue  # misconfigured — silently skip on preview path
             if not scheduler.is_doctor_available(db, doctor.id, slot_start, slot_end, buffer_minutes):
                 continue
-            for room in rooms:
-                if not scheduler.is_room_available(db, room.id, slot_start, slot_end, buffer_minutes):
-                    continue
-                score = scheduler.score_idle_time(db, doctor.id, room.id, slot_start, slot_end)
-                options.append(SlotOption(
-                    start_time=slot_start,
-                    end_time=slot_end,
-                    doctor=doctor.name,
-                    doctor_id=doctor.id,
-                    room=room.name,
-                    room_id=room.id,
-                    idle_time_score=round(score, 2),
-                ))
+            room = db.get(Room, doctor.primary_room_id)
+            if room is None:
+                continue
+            equipped = db.execute(
+                _select(_room_procedures.c.room_id).where(
+                    _room_procedures.c.room_id == room.id,
+                    _room_procedures.c.procedure == procedure,
+                )
+            ).first()
+            if not equipped:
+                continue
+            if not scheduler.is_room_available(db, room.id, slot_start, slot_end, buffer_minutes):
+                continue
+            score = scheduler.score_idle_time(db, doctor.id, room.id, slot_start, slot_end)
+            options.append(SlotOption(
+                start_time=slot_start,
+                end_time=slot_end,
+                doctor=doctor.name,
+                doctor_id=doctor.id,
+                room=room.name,
+                room_id=room.id,
+                idle_time_score=round(score, 2),
+            ))
         slot_start += timedelta(minutes=duration_minutes)
 
     options.sort(key=lambda s: s.idle_time_score)
@@ -686,6 +770,11 @@ def available_slots(procedure: str, date: str, db: Session = Depends(get_db)):
 @app.get("/doctors", response_model=list[DoctorRead])
 def list_doctors(db: Session = Depends(get_db)):
     return db.query(Doctor).order_by(Doctor.id).all()
+
+
+@app.get("/rooms", response_model=list[RoomRead])
+def list_rooms(db: Session = Depends(get_db)):
+    return db.query(Room).order_by(Room.id).all()
 
 
 def _appointment_read(a: Appointment, db: Session) -> AppointmentRead:
@@ -954,6 +1043,67 @@ def admin_delete_leave(leave_id: int, admin_key: str = "", db: Session = Depends
     row = db.get(DoctorLeave, leave_id)
     if not row:
         raise HTTPException(status_code=404, detail="Leave record not found.")
+    db.delete(row)
+    db.commit()
+    return {"message": "Deleted."}
+
+
+# ---------------------------------------------------------------------------
+# Admin — Room Blocks
+# ---------------------------------------------------------------------------
+
+@app.get("/admin/room-blocks", response_model=list[RoomBlockRead])
+def admin_list_room_blocks(admin_key: str = "", db: Session = Depends(get_db)):
+    require_admin(admin_key)
+    rows = db.query(RoomBlock).order_by(RoomBlock.room_id, RoomBlock.date_from).all()
+    return [
+        RoomBlockRead(
+            id=r.id, room_id=r.room_id, room_name=r.room.name,
+            date_from=r.date_from, date_to=r.date_to,
+            reason=r.reason, blocked_by=r.blocked_by,
+        )
+        for r in rows
+    ]
+
+
+@app.post("/admin/room-blocks", response_model=RoomBlockRead)
+def admin_create_room_block(body: RoomBlockCreate, admin_key: str = "", db: Session = Depends(get_db)):
+    require_admin(admin_key)
+    if body.date_to <= body.date_from:
+        raise HTTPException(status_code=400, detail="date_to must be after date_from.")
+    row = RoomBlock(**body.model_dump())
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+
+    # Warn about existing non-cancelled appointments inside the blocked window
+    conflicts = db.query(Appointment).filter(
+        Appointment.room_id == row.room_id,
+        Appointment.status != "cancelled",
+        Appointment.start_time < row.date_to,
+        Appointment.end_time > row.date_from,
+    ).all()
+    warning = None
+    if conflicts:
+        warning = [
+            f"Appointment #{a.id} ({a.procedure}) at {a.start_time.strftime('%Y-%m-%d %H:%M')} is still scheduled in this room."
+            for a in conflicts
+        ]
+
+    return RoomBlockRead(
+        id=row.id, room_id=row.room_id, room_name=row.room.name,
+        date_from=row.date_from, date_to=row.date_to,
+        reason=row.reason, blocked_by=row.blocked_by,
+        warning=warning,
+    )
+
+
+@app.delete("/admin/room-blocks/{block_id}")
+def admin_delete_room_block(block_id: int, admin_key: str = "", db: Session = Depends(get_db)):
+    require_admin(admin_key)
+    row = db.get(RoomBlock, block_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Room block not found.")
     db.delete(row)
     db.commit()
     return {"message": "Deleted."}

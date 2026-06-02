@@ -26,8 +26,10 @@ class Doctor(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String, nullable=False)
+    primary_room_id = Column(Integer, ForeignKey("rooms.id"), nullable=True)
 
     appointments = relationship("Appointment", back_populates="doctor")
+    primary_room = relationship("Room", foreign_keys=[primary_room_id])
 
 
 class Room(Base):
@@ -126,6 +128,19 @@ class Waitlist(Base):
 
     patient = relationship("Patient")
     doctor = relationship("Doctor")
+
+
+class RoomBlock(Base):
+    __tablename__ = "room_blocks"
+
+    id         = Column(Integer, primary_key=True, index=True)
+    room_id    = Column(Integer, ForeignKey("rooms.id"), nullable=False)
+    date_from  = Column(DateTime, nullable=False)
+    date_to    = Column(DateTime, nullable=False)
+    reason     = Column(String, nullable=True)
+    blocked_by = Column(String, nullable=True)
+
+    room = relationship("Room")
 
 
 # Partial unique indexes — only enforce uniqueness for non-cancelled appointments.

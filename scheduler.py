@@ -6,9 +6,13 @@ from sqlalchemy.exc import IntegrityError
 
 from models import (
     Doctor, Room, Patient, Appointment, ProcedureConfig,
-    DoctorAvailability, DoctorLeave,
+    DoctorAvailability, DoctorLeave, RoomBlock,
     doctor_procedures, room_procedures,
 )
+
+
+class DoctorRoomConfigError(Exception):
+    """Raised when a doctor qualified for a procedure has no usable primary room."""
 
 
 # ---------------------------------------------------------------------------
@@ -33,6 +37,40 @@ def get_rooms_for_procedure(db: Session, procedure: str) -> list[Room]:
         )
     ).scalars().all()
     return db.query(Room).filter(Room.id.in_(equipped_ids)).all()
+
+
+def validate_doctor_room_equipment(db: Session) -> list[str]:
+    """
+    Verify the invariant: for every doctor with a primary_room_id set, the set of
+    procedures that doctor performs (doctor_procedures) must be a subset of the
+    procedures their primary room is equipped for (room_procedures).
+
+    Returns a list of human-readable violation strings; an empty list means the
+    data is consistent. Doctors without a primary_room_id are skipped, so this is
+    safe to call before the primary_room_id column exists (it reads via getattr).
+    """
+    violations: list[str] = []
+    for doctor in db.query(Doctor).all():
+        primary_room_id = getattr(doctor, "primary_room_id", None)
+        if primary_room_id is None:
+            violations.append(f"{doctor.name} has no primary room assigned.")
+            continue
+        doctor_procs = set(db.execute(
+            select(doctor_procedures.c.procedure).where(
+                doctor_procedures.c.doctor_id == doctor.id
+            )
+        ).scalars().all())
+        room_procs = set(db.execute(
+            select(room_procedures.c.procedure).where(
+                room_procedures.c.room_id == primary_room_id
+            )
+        ).scalars().all())
+        for proc in sorted(doctor_procs - room_procs):
+            violations.append(
+                f"{doctor.name} performs '{proc}' but their primary room "
+                f"(room_id={primary_room_id}) is not equipped for it."
+            )
+    return violations
 
 
 def get_duration(db: Session, procedure: str, doctor_id: int | None) -> tuple[int, float]:
@@ -161,8 +199,20 @@ def is_doctor_available(db: Session, doctor_id: int, start: datetime, end: datet
     return conflict is None
 
 
+def is_room_blocked(db: Session, room_id: int, start: datetime, end: datetime) -> bool:
+    """True if any RoomBlock covers any part of [start, end)."""
+    block = db.query(RoomBlock).filter(
+        RoomBlock.room_id == room_id,
+        RoomBlock.date_from < end,
+        RoomBlock.date_to > start,
+    ).first()
+    return block is not None
+
+
 def is_room_available(db: Session, room_id: int, start: datetime, end: datetime, buffer_minutes: int = 0) -> bool:
-    """True if the room has no appointment overlapping the requested window (respecting buffer)."""
+    """True if the room is not blocked and has no appointment overlapping the window (respecting buffer)."""
+    if is_room_blocked(db, room_id, start, end):
+        return False
     effective_start = start - timedelta(minutes=buffer_minutes)
     conflict = db.query(Appointment).filter(
         Appointment.room_id == room_id,
@@ -220,26 +270,51 @@ def find_best_slot(
 ) -> tuple[Doctor, Room] | None:
     """
     Return the available (doctor, room) pair that minimises idle time around
-    the proposed slot. Returns None if nothing is available.
+    the proposed slot. Returns None if nothing is available (schedule full).
+    Raises DoctorRoomConfigError if a qualified doctor has no usable primary room
+    AND that misconfiguration is the sole reason no booking is possible.
     """
     doctors = get_doctors_for_procedure(db, procedure)
-    rooms   = get_rooms_for_procedure(db, procedure)
 
     best: tuple[Doctor, Room] | None = None
     best_score = float("inf")
+    config_errors: list[DoctorRoomConfigError] = []
 
     for doctor in doctors:
         if not is_doctor_available(db, doctor.id, start, end, buffer_minutes):
+            continue  # off-duty / full — normal
+        if doctor.primary_room_id is None:
+            config_errors.append(DoctorRoomConfigError(
+                f"{doctor.name} has no room assigned. Please contact an administrator."
+            ))
             continue
-        for room in rooms:
-            if not is_room_available(db, room.id, start, end, buffer_minutes):
-                continue
-            score = score_idle_time(db, doctor.id, room.id, start, end)
-            if score < best_score:
-                best_score = score
-                best = (doctor, room)
+        room = db.get(Room, doctor.primary_room_id)
+        if room is None:
+            config_errors.append(DoctorRoomConfigError(
+                f"{doctor.name}'s assigned room no longer exists. Please contact an administrator."
+            ))
+            continue
+        # Equipment check: this doctor's primary room must support the procedure
+        equipped = db.execute(
+            select(room_procedures.c.room_id).where(
+                room_procedures.c.room_id == room.id,
+                room_procedures.c.procedure == procedure,
+            )
+        ).first()
+        if not equipped:
+            continue  # room not equipped for this procedure — normal skip
+        if not is_room_available(db, room.id, start, end, buffer_minutes):
+            continue  # busy or blocked — normal
+        score = score_idle_time(db, doctor.id, room.id, start, end)
+        if score < best_score:
+            best_score = score
+            best = (doctor, room)
 
-    return best
+    if best is not None:
+        return best
+    if config_errors:
+        raise config_errors[0]
+    return None
 
 
 def find_next_available_slot(
@@ -326,11 +401,25 @@ def book_appointment(
 ) -> Appointment:
     """
     Create and persist an appointment after confirming no double-booking.
-    Raises ValueError if the doctor or room is not available in the window.
+    Raises ValueError if the doctor or room is not available in the window,
+    or if room_id does not match the doctor's primary room.
     """
-    if not is_doctor_available(db, doctor_id, start, end):
+    doctor = db.get(Doctor, doctor_id)
+    if doctor is None:
+        raise ValueError(f"Doctor {doctor_id} not found.")
+    if doctor.primary_room_id is not None and room_id != doctor.primary_room_id:
+        raise ValueError(
+            f"Room {room_id} is not {doctor.name}'s assigned room (expected room {doctor.primary_room_id})."
+        )
+    # Resolve buffer so the integrity re-check matches the selection logic
+    try:
+        dur, buf_pct = get_duration(db, procedure, doctor_id)
+        buffer_minutes = get_buffer_minutes(dur, buf_pct)
+    except ValueError:
+        buffer_minutes = 0
+    if not is_doctor_available(db, doctor_id, start, end, buffer_minutes):
         raise ValueError(f"Doctor {doctor_id} is not available from {start} to {end}.")
-    if not is_room_available(db, room_id, start, end):
+    if not is_room_available(db, room_id, start, end, buffer_minutes):
         raise ValueError(f"Room {room_id} is not available from {start} to {end}.")
 
     appointment = Appointment(

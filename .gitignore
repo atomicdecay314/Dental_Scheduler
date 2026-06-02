@@ -1,4 +1,5 @@
 dental.db
+verify_scratch.db
 __pycache__/
 .venv/
 *.pyc
