@@ -2,7 +2,7 @@
 verify_room_feature.py — deterministic verification for the primary_room_id +
 RoomBlock change. Run from the repo root:
 
-    .venv/bin/python verify_room_feature.py
+    python tests/verify_room_feature.py
 
 It uses a SEPARATE throwaway SQLite file (verify_scratch.db) so your real
 dental.db is never touched. It tests the scheduler layer directly (no Gemini,
@@ -27,6 +27,9 @@ from datetime import datetime, timedelta
 # --- Force a throwaway DB BEFORE importing anything that builds the engine ----
 # database.py hardcodes sqlite:///./dental.db, so we point the whole process at
 # a scratch file by monkeypatching the URL via env-independent override below.
+# Make repo-root modules importable when run as tests/verify_room_feature.py
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 SCRATCH_DB = "verify_scratch.db"
 if os.path.exists(SCRATCH_DB):
     os.remove(SCRATCH_DB)

@@ -8,9 +8,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 # Install dependencies
 .venv/bin/pip install -r requirements.txt
 
-# Download spaCy model (required once after install)
-.venv/bin/python -m spacy download en_core_web_sm
-
 # Seed the database with doctors, rooms, and patients
 .venv/bin/python seed.py
 
