@@ -4,3 +4,7 @@ __pycache__/
 .venv/
 *.pyc
 .env
+
+# Tooling
+.pytest_cache/
+*.db.bak
